@@ -204,12 +204,44 @@ def test_playback_info_caps_old_lines():
     print(f"[OK] 回放信息只保留最近 {ag.PLAYBACK_INFO_MAX_LINES} 行")
 
 
+def test_clear_playback_info_resets_line_count():
+    """清空回放信息时必须重置行数计数
+
+    否则计数会随着每次回放不断增长，保留上限被提前触发：
+    第二次回放刚写几行就会开始删除历史内容。
+    """
+    app = DelayFake()
+    app.is_playing = True
+    app.test_index = 1
+
+    for i in range(100):
+        app.update_playback_info(f"第 {i} 行")
+    app._flush_playback_info()
+    assert app._playback_info_line_count == 100, \
+        f"行数计数不对: {app._playback_info_line_count}"
+
+    # 模拟新一次回放开始：清空文本框
+    app._clear_playback_info()
+    assert app._playback_info_line_count == 0, \
+        f"清空后行数计数未重置: {app._playback_info_line_count}"
+    assert len(app._playback_info_buffer) == 0, "清空后缓冲区未清空"
+
+    # 清空后再写少量内容，不应触发删除逻辑
+    for i in range(10):
+        app.update_playback_info(f"新回放 第 {i} 行")
+    app._flush_playback_info()
+    assert app._playback_info_line_count == 10, \
+        f"清空后行数计数错误: {app._playback_info_line_count}"
+    print("[OK] 清空回放信息时行数计数同步重置")
+
+
 def run():
     test_pyautogui_pause_reduced_during_playback()
     test_abortable_sleep_has_no_accumulated_drift()
     test_playback_info_is_buffered_not_written_per_line()
     test_playback_info_single_line_per_action()
     test_playback_info_caps_old_lines()
+    test_clear_playback_info_resets_line_count()
     print("\n全部通过")
 
 

@@ -1628,7 +1628,7 @@ class AutoTestGUI:
             return
 
         # 清空回放信息列表（使用root.after确保线程安全）
-        self.root.after(0, lambda: self.playback_list.delete("1.0", tk.END))
+        self.root.after(0, self._clear_playback_info)
         self.root.after(0, lambda: self.status_var.set("正在执行..."))
         if not self.actions:
             # 没有动作可执行：立即复位界面，避免按钮卡在"停止回放"
@@ -2013,6 +2013,21 @@ class AutoTestGUI:
             # 回放线程：只在"没有待执行的刷新"时安排一次，
             # 连续多条信息会合并成一次界面刷新
             self._schedule_playback_info_flush(0)
+
+    def _clear_playback_info(self):
+        """清空回放信息文本框（必须在主线程调用）
+
+        同时重置行数计数，否则计数会随着每次回放不断增长，
+        导致保留上限被提前触发。
+        """
+        with self._playback_info_lock:
+            self._playback_info_buffer = []
+        self._playback_info_line_count = 0
+        try:
+            self.playback_list.delete("1.0", tk.END)
+        except tk.TclError:
+            # 窗口可能已关闭
+            pass
 
     def _flush_playback_info(self):
         """把缓冲区里的回放信息一次性写入文本框（必须在主线程调用）"""
