@@ -86,6 +86,7 @@ class FakePyAutoGUI:
 
     def __init__(self):
         self.FAILSAFE = True
+        self.PAUSE = ag.PYAUTOGUI_ORIGINAL_PAUSE
         self._pos = (500, 500)
         self.clicks = 0
         self.moves = 0
@@ -144,6 +145,11 @@ class Fake(ag.AutoTestGUI):
         self.interval_random = FakeVar(False)
         self.interval_min = FakeVar(0.5)
         self.interval_max = FakeVar(1.5)
+        # 回放信息缓冲（对应真实类的同名属性）
+        self._playback_info_buffer = []
+        self._playback_info_lock = Lock()
+        self._playback_info_line_count = 0
+        self._playback_info_flush_scheduled = False
 
 
 def make_loop_group(loop_count=50, delay=0.05):

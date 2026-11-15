@@ -4,7 +4,7 @@ import pyautogui
 import keyboard as kb  # 修改为 kb，避免与pynput.keyboard冲突
 import json
 import time
-from threading import Thread, Lock, Event, current_thread
+from threading import Thread, Lock, Event, current_thread, main_thread
 import os
 from pynput import mouse  # 添加鼠标监听器
 from pynput import keyboard  # 添加键盘监听器
@@ -34,6 +34,19 @@ INSERT_ACTION_DEFAULT = "left_click"
 
 # Esc 键的虚拟键码（VK_ESCAPE），用于直接查询物理按键状态
 VK_ESCAPE = 0x1B
+
+# pyautogui 自带的全局停顿（秒/次调用）。默认值 0.1 秒相当于每个动作
+# 额外多等 0.1~0.5 秒（一次单击 = moveTo + click 两次调用）。
+# 这里记录原始值，回放结束后恢复。
+PYAUTOGUI_ORIGINAL_PAUSE = getattr(pyautogui, 'PAUSE', 0.1)
+# 回放期间使用的停顿（秒/次调用）：保留一点必要的间隔，又显著缩短额外延时
+PLAYBACK_PYAUTOGUI_PAUSE = 0.02
+
+# 回放信息刷新间隔（毫秒）：回放线程只往缓冲区写文本，
+# 由主线程定时批量写入文本框，避免跨线程操作界面造成等待
+PLAYBACK_INFO_FLUSH_INTERVAL = 100
+# 回放信息文本框保留的最大行数，超出后丢弃最早的记录
+PLAYBACK_INFO_MAX_LINES = 2000
 
 
 def build_insert_action(option, x, y, delay):
@@ -156,6 +169,12 @@ class AutoTestGUI:
         self.default_delay_max = tk.DoubleVar(value=2.0)  # 默认最大延时
         self.default_delay_base = tk.DoubleVar(value=1.0)  # 默认指数延时基数
         self.playback_info = []  # 存储回放信息
+        # 回放信息缓冲：回放线程只把文本放进来（加锁），
+        # 由主线程定时批量写入文本框，避免跨线程操作界面造成等待
+        self._playback_info_buffer = []
+        self._playback_info_lock = Lock()
+        self._playback_info_line_count = 0
+        self._playback_info_flush_scheduled = False
         self._relative_delay_cache = {}  # 缓存相对延时计算结果
         self._relative_delay_valid = False  # 缓存是否有效
         self._listener_stop_scheduled = False  # 标记是否已计划停止监听器
@@ -994,6 +1013,7 @@ class AutoTestGUI:
                     and thread is not current_thread()):
                 return
             pyautogui.FAILSAFE = True
+            pyautogui.PAUSE = PYAUTOGUI_ORIGINAL_PAUSE
 
     def _end_playback(self, index=None, status_text=None, enable_all_buttons=False,
                       restore_failsafe=True):
@@ -1020,6 +1040,8 @@ class AutoTestGUI:
             except tk.TclError:
                 # 窗口可能已关闭
                 pass
+            # 回放结束：把缓冲区里最后一批信息显示出来
+            self._flush_playback_info()
 
         # 同步复位播放标志与故障保护开关（仅当前代号）
         # 必须在锁内完成：避免与新回放的启动/结束交错，
@@ -1031,6 +1053,8 @@ class AutoTestGUI:
             self.is_playing = False
             if restore_failsafe:
                 pyautogui.FAILSAFE = True  # 恢复故障保护
+                # 恢复 pyautogui 默认停顿
+                pyautogui.PAUSE = getattr(self, '_pyautogui_pause_backup', PYAUTOGUI_ORIGINAL_PAUSE)
 
         try:
             self.root.after(0, _do_finalize)
@@ -1077,6 +1101,10 @@ class AutoTestGUI:
             # 在锁内关闭 pyautogui 的故障保护，避免与停止流程的
             # "恢复故障保护" 操作交错，导致新回放的故障保护被误开
             pyautogui.FAILSAFE = False
+            # 回放期间降低 pyautogui 自带的全局停顿：
+            # 默认 0.1 秒/次调用会让每个动作额外多等 0.1~0.5 秒
+            # （一次单击 = moveTo + click 两次调用）
+            pyautogui.PAUSE = PLAYBACK_PYAUTOGUI_PAUSE
 
         def _apply_start_ui():
             # 若本次回放在排队期间已被停止或取代，则不要覆盖其界面状态
@@ -1088,6 +1116,8 @@ class AutoTestGUI:
                 self.record_btn.config(state='disabled')
             except tk.TclError:
                 pass
+            # 启动回放信息刷新定时器（主线程）
+            self._schedule_playback_info_flush(PLAYBACK_INFO_FLUSH_INTERVAL)
 
         try:
             self.root.after(0, _apply_start_ui)
@@ -1271,6 +1301,47 @@ class AutoTestGUI:
         finally:
             pyautogui.FAILSAFE = True  # 恢复故障保护
 
+    def _describe_playback_action(self, action):
+        """生成回放信息的动作描述（不含延时前缀）
+
+        各分支共用同一份描述逻辑，保证动作列表与回放信息文案一致。
+        """
+        action_type = action.get('type')
+        remark = action.get('remark', '')
+        remark_info = f" {remark}" if remark else ""
+        if action_type == 'click':
+            return f"单击 {action.get('button', 'left')} ({action.get('x')}, {action.get('y')}){remark_info}"
+        if action_type == 'doubleclick':
+            return f"双击 {action.get('button', 'left')} ({action.get('x')}, {action.get('y')}){remark_info}"
+        if action_type == 'enter':
+            return f"回车 ({action.get('x')}, {action.get('y')}){remark_info}"
+        if action_type == 'move':
+            return f"移动到 ({action.get('x')}, {action.get('y')}){remark_info}"
+        if action_type == 'input':
+            text = action.get('text', '')
+            shown = text[:30] + ("..." if len(text) > 30 else "")
+            return f"输入: {shown}{remark_info}"
+        if action_type == 'keyboard':
+            return f"按键: {action.get('keys', [])}{remark_info}"
+        if action_type == 'scroll':
+            return f"滚动 {action.get('dy', 0)}{remark_info}"
+        if action_type == 'screenshot':
+            return "截屏"
+        return self._describe_action(action)
+
+    def _log_playback_action(self, action, delay=None, indent=""):
+        """记录一条动作回放信息
+
+        有延时时显示"等待 X秒 → 动作"，否则只显示动作本身。
+        """
+        desc = self._describe_playback_action(action)
+        if delay is None:
+            delay = action.get('delay', 0)
+        if delay and delay > 0:
+            self.update_playback_info(f"{indent}等待 {delay}秒 → {desc}")
+        else:
+            self.update_playback_info(f"{indent}{desc}")
+
     def _execute_single_action(self, action, loop_index=0, index=None):
         """执行单个动作（用于循环组）
 
@@ -1294,7 +1365,8 @@ class AutoTestGUI:
             pyautogui.click(button=button)
         elif action_type == 'doubleclick':
             button = action.get('button', 'left')
-            pyautogui.moveTo(action['x'], action['y'], duration=0.1)
+            # 双击本身就会移动到目标坐标，此处的移动直接瞬移即可
+            pyautogui.moveTo(action['x'], action['y'], duration=0)
             pyautogui.doubleClick(x=action['x'], y=action['y'], button=button)
         elif action_type == 'enter':
             # 回车：先点击目标位置使其获得焦点，再按下回车键
@@ -1305,12 +1377,12 @@ class AutoTestGUI:
             keys = [k.lower() for k in action.get('keys', [])]
             self.execute_keyboard_action(keys)
         elif action_type == 'scroll':
-            pyautogui.moveTo(action['x'], action['y'], duration=0.1)
+            pyautogui.moveTo(action['x'], action['y'], duration=0)
             scroll_amount = int(action.get('dy', 0) * 100)
             if scroll_amount != 0:
                 pyautogui.scroll(scroll_amount)
         elif action_type == 'move':
-            pyautogui.moveTo(action['x'], action['y'], duration=0.1)
+            pyautogui.moveTo(action['x'], action['y'], duration=0)
         elif action_type == 'screenshot':
             self.take_screenshot(
                 delay=action.get('delay', 0),
@@ -1615,66 +1687,31 @@ class AutoTestGUI:
                                 return
 
                     if action['type'] == 'move':
-                        delay = action.get('delay', 0)
-                        remark = action.get('remark', '')
-                        remark_info = f" {remark}" if remark else ""
-                        action_desc = f"移动到 ({action['x']}, {action['y']}){remark_info}"
-                        if delay > 0:
-                            self.update_playback_info(f"等待 {delay}秒 → {action_desc}")
-                        else:
-                            self.update_playback_info(action_desc)
+                        self._log_playback_action(action)
                         next_is_click = (i < len(self.actions) - 1 and
                                        self.actions[i + 1]['type'] in ['click', 'doubleclick'])
                         if next_is_click:
                             pyautogui.moveTo(action['x'], action['y'], duration=0)
                     elif action['type'] == 'click':
-                        delay = action.get('delay', 0)
-                        remark = action.get('remark', '')
-                        remark_info = f" {remark}" if remark else ""
-                        action_desc = f"单击 ({action['x']}, {action['y']}){remark_info}"
-                        if delay > 0:
-                            self.update_playback_info(f"等待 {delay}秒 → {action_desc}")
-                        else:
-                            self.update_playback_info(action_desc)
+                        self._log_playback_action(action)
                         button = action.get('button', 'left')
                         # 使用pyautogui移动并点击
                         pyautogui.moveTo(action['x'], action['y'], duration=0)
                         pyautogui.click(button=button)
                     elif action['type'] == 'doubleclick':
-                        delay = action.get('delay', 0)
-                        remark = action.get('remark', '')
-                        remark_info = f" {remark}" if remark else ""
-                        action_desc = f"双击 ({action['x']}, {action['y']}){remark_info}"
-                        if delay > 0:
-                            self.update_playback_info(f"等待 {delay}秒 → {action_desc}")
-                        else:
-                            self.update_playback_info(action_desc)
+                        self._log_playback_action(action)
                         button = action.get('button', 'left')
-                        pyautogui.moveTo(action['x'], action['y'], duration=0.1)
+                        pyautogui.moveTo(action['x'], action['y'], duration=0)
                         pyautogui.doubleClick(x=action['x'], y=action['y'], button=button)
                     elif action['type'] == 'enter':
-                        delay = action.get('delay', 0)
-                        remark = action.get('remark', '')
-                        remark_info = f" {remark}" if remark else ""
-                        action_desc = f"回车 ({action['x']}, {action['y']}){remark_info}"
-                        if delay > 0:
-                            self.update_playback_info(f"等待 {delay}秒 → {action_desc}")
-                        else:
-                            self.update_playback_info(action_desc)
+                        self._log_playback_action(action)
                         # 先点击目标位置使其获得焦点，再按下回车键
                         pyautogui.moveTo(action['x'], action['y'], duration=0)
                         pyautogui.click(button='left')
                         pyautogui.press('enter')
                     elif action['type'] == 'input':
-                        delay = action.get('delay', 0)
-                        remark = action.get('remark', '')
-                        remark_info = f" {remark}" if remark else ""
-                        action_desc = f"输入: {action.get('text', '')[:30]}...{remark_info}"
-                        if delay > 0:
-                            self.update_playback_info(f"等待 {delay}秒 → {action_desc}")
-                        else:
-                            self.update_playback_info(action_desc)
-                        pyautogui.moveTo(action['x'], action['y'], duration=0.2)
+                        self._log_playback_action(action)
+                        pyautogui.moveTo(action['x'], action['y'], duration=0)
                         pyautogui.click(x=action['x'], y=action['y'])
                         # 清空输入框
                         pyautogui.hotkey('ctrl', 'a')
@@ -1682,26 +1719,12 @@ class AutoTestGUI:
                         # 输入文本
                         pyautogui.write(action.get('text', ''), interval=0.02)
                     elif action['type'] == 'keyboard':
-                        delay = action.get('delay', 0)
-                        remark = action.get('remark', '')
-                        remark_info = f" {remark}" if remark else ""
-                        action_desc = f"按键: {action['keys']}{remark_info}"
-                        if delay > 0:
-                            self.update_playback_info(f"等待 {delay}秒 → {action_desc}")
-                        else:
-                            self.update_playback_info(action_desc)
+                        self._log_playback_action(action)
                         keys = [k.lower() for k in action['keys']]
                         self.execute_keyboard_action(keys)
                     elif action['type'] == 'scroll':
-                        delay = action.get('delay', 0)
-                        remark = action.get('remark', '')
-                        remark_info = f" {remark}" if remark else ""
-                        action_desc = f"滚动 {action.get('dy', 0)}{remark_info}"
-                        if delay > 0:
-                            self.update_playback_info(f"等待 {delay}秒 → {action_desc}")
-                        else:
-                            self.update_playback_info(action_desc)
-                        pyautogui.moveTo(action['x'], action['y'], duration=0.2)
+                        self._log_playback_action(action)
+                        pyautogui.moveTo(action['x'], action['y'], duration=0)
                         scroll_amount = int(action['dy'] * 100)
                         if scroll_amount != 0:
                             pyautogui.scroll(scroll_amount)
@@ -1768,41 +1791,16 @@ class AutoTestGUI:
                                 if self._should_abort_playback(index):
                                     self._abort_playback(index)
                                     return
-                                action_type = loop_action.get('type', '')
                                 action_delay = loop_action.get('delay', 0)
-                                action_remark = loop_action.get('remark', '')
-                                remark_info = f" {action_remark}" if action_remark else ""
 
-                                # 根据动作类型生成描述并执行
-                                if action_type == 'click':
-                                    btn = loop_action.get('button', 'left')
-                                    desc = f"  → 单击 {btn} ({loop_action.get('x')}, {loop_action.get('y')}){remark_info}"
-                                elif action_type == 'doubleclick':
-                                    btn = loop_action.get('button', 'left')
-                                    desc = f"  → 双击 {btn} ({loop_action.get('x')}, {loop_action.get('y')}){remark_info}"
-                                elif action_type == 'enter':
-                                    desc = f"  → 回车 ({loop_action.get('x')}, {loop_action.get('y')}){remark_info}"
-                                elif action_type == 'keyboard':
-                                    desc = f"  → 按键 {loop_action.get('keys', [])}{remark_info}"
-                                elif action_type == 'scroll':
-                                    desc = f"  → 滚动 {loop_action.get('dy', 0)}{remark_info}"
-                                elif action_type == 'move':
-                                    desc = f"  → 移动到 ({loop_action.get('x')}, {loop_action.get('y')}){remark_info}"
-                                elif action_type == 'input':
-                                    desc = f"  → 输入: {loop_action.get('text', '')[:20]}{remark_info}"
-                                elif action_type == 'traverse_input':
-                                    desc = f"  → {self._describe_action(loop_action)}"
-                                else:
-                                    desc = f"  → {action_type}"
+                                # 记录动作信息（与主列表共用同一份描述逻辑）
+                                self._log_playback_action(loop_action, delay=action_delay, indent="  ")
 
                                 if action_delay > 0:
-                                    self.update_playback_info(f"  等待 {action_delay}秒 → {desc}")
                                     # 使用可中断的等待，Esc / 故障保护可立即生效
                                     if not self._safe_sleep_with_failsafe(action_delay, index):
                                         self._abort_playback(index)
                                         return
-                                else:
-                                    self.update_playback_info(desc)
                                 self._execute_single_action(loop_action, loop_idx, index)
 
                             # 循环间隔
@@ -1996,16 +1994,78 @@ class AutoTestGUI:
             self._restore_failsafe_if_idle(worker=current_thread())
 
     def update_playback_info(self, text):
-        """更新回放信息列表（线程安全）"""
-        # 使用root.after确保在主线程中执行UI操作
-        self.root.after(0, lambda: self._do_update_playback_info(text))
+        """记录一条回放信息（线程安全）
+
+        回放线程不直接操作界面控件，只把文本放进缓冲区；
+        由主线程定时（PLAYBACK_INFO_FLUSH_INTERVAL 毫秒）批量写入文本框。
+
+        这样做有两个好处：
+        1. 避免回放线程频繁调用 root.after —— 跨线程调用要等主线程处理，
+           实测主线程繁忙时单次可阻塞 30~60 毫秒；
+        2. 一次批量写入比逐条 insert/see 便宜得多。
+        """
+        with self._playback_info_lock:
+            self._playback_info_buffer.append(text)
+        if current_thread() is main_thread():
+            # 主线程调用（如界面上的截屏提示）：立即刷新，避免信息滞留
+            self._flush_playback_info()
+        else:
+            # 回放线程：只在"没有待执行的刷新"时安排一次，
+            # 连续多条信息会合并成一次界面刷新
+            self._schedule_playback_info_flush(0)
+
+    def _flush_playback_info(self):
+        """把缓冲区里的回放信息一次性写入文本框（必须在主线程调用）"""
+        with self._playback_info_lock:
+            if not self._playback_info_buffer:
+                return
+            texts = self._playback_info_buffer
+            self._playback_info_buffer = []
+        try:
+            self.playback_list.insert(tk.END, "\n".join(texts) + "\n")
+            self.playback_list.see(tk.END)
+            self._playback_info_line_count += len(texts)
+            # 只保留最近的若干行，避免长时间回放把文本框撑爆
+            if self._playback_info_line_count > PLAYBACK_INFO_MAX_LINES:
+                excess = self._playback_info_line_count - PLAYBACK_INFO_MAX_LINES
+                self.playback_list.delete("1.0", f"{excess + 1}.0")
+                self._playback_info_line_count -= excess
+        except tk.TclError:
+            # 窗口可能已关闭
+            pass
+
+    def _schedule_playback_info_flush(self, delay_ms=0):
+        """安排一次回放信息刷新
+
+        同一时刻只允许存在一个待执行的刷新，
+        因此连续追加的多条信息只会触发一次界面刷新。
+        """
+        if self._playback_info_flush_scheduled:
+            return
+        self._playback_info_flush_scheduled = True
+        try:
+            self.root.after(delay_ms, self._on_playback_info_flush)
+        except Exception:
+            self._playback_info_flush_scheduled = False
+
+    def _on_playback_info_flush(self):
+        """执行回放信息刷新（主线程）
+
+        回放进行中持续刷新；回放结束后若缓冲区仍有内容也再刷新一轮，
+        确保最后几条信息不会滞留到下一次回放才显示。
+        """
+        self._playback_info_flush_scheduled = False
+        self._flush_playback_info()
+        with self._playback_info_lock:
+            has_pending = bool(self._playback_info_buffer)
+        if self.is_playing or has_pending:
+            self._schedule_playback_info_flush(PLAYBACK_INFO_FLUSH_INTERVAL)
 
     def _do_update_playback_info(self, text):
         """实际更新UI的方法（必须在主线程中调用）"""
         try:
             self.playback_list.insert(tk.END, text + "\n")
             self.playback_list.see(tk.END)
-            # 移除update()调用以降低CPU占用
         except tk.TclError:
             # 窗口可能已关闭
             pass
@@ -2015,6 +2075,11 @@ class AutoTestGUI:
 
         每 0.05 秒检查一次是否需要中止（Esc 停止 / 播放代号过期 /
         鼠标移到屏幕左上角），因此阻塞等待可以被立即打断。
+
+        等待以"绝对截止时间"计算，而不是累加每次的睡眠时长：
+        time.sleep 在 Windows 上受系统计时器精度影响，每次实际都会略微超出
+        （实测 50ms 的睡眠平均多睡 7ms），累加后总时长会明显偏长
+        （实测 1 秒的等待实际用了 1.17 秒）。
 
         Args:
             duration: 需要睡眠的总时长（秒）
@@ -2027,12 +2092,12 @@ class AutoTestGUI:
         if duration <= 0:
             return not self._should_abort_playback(index)
         check_interval = 0.05  # 每0.05秒检查一次
-        elapsed = 0.0
-        while elapsed < duration:
-            remaining = duration - elapsed
-            sleep_time = min(check_interval, remaining)
-            time.sleep(sleep_time)
-            elapsed += sleep_time
+        deadline = time.monotonic() + duration
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(check_interval, remaining))
 
             # 统一的中止判定（停止信号 / 代号过期 / 左上角故障保护）
             if self._should_abort_playback(index):
