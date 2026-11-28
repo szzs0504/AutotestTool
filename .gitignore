@@ -7,3 +7,5 @@ screenshots/*.png
 actions/
 .serena/
 安装包/
+# VS Code / Electron 的崩溃日志，与本项目无关
+debug.log
