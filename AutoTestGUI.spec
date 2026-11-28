@@ -22,7 +22,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='AutoTestGUI_V2.46_autoload',
+    name='AutoTestGUI_V2.47',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
