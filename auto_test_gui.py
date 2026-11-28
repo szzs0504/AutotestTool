@@ -89,11 +89,134 @@ def take_screenshot(use_timestamp=True):
     except Exception as e:
         print(f"Screenshot failed: {e}")
 
-def is_admin():    
+def is_admin():
     try:
         return ctypes.windll.shell32.IsUserAnAdmin()
     except OSError:
         return False
+
+
+# ---------------------------------------------------------------------------
+# 会话持久化：关闭时保存当前脚本，下次启动自动加载
+# ---------------------------------------------------------------------------
+# 配置目录放在用户 AppData 下：
+# 1) 打包成单文件 exe 后 __file__ 位于 PyInstaller 的临时解包目录，
+#    程序退出即被删除，不能用来存配置；
+# 2) 程序安装在 Program Files 时普通用户也无权写入自身目录。
+APP_DATA_DIR_NAME = "AutoTestGUI"
+LAST_SESSION_FILENAME = "last_session.json"
+
+
+def app_data_dir():
+    """返回存放用户配置的目录（%APPDATA%\\AutoTestGUI），不存在时创建"""
+    base = os.environ.get('APPDATA') or os.path.expanduser('~')
+    path = os.path.join(base, APP_DATA_DIR_NAME)
+    try:
+        os.makedirs(path, exist_ok=True)
+    except Exception as e:
+        print(f"创建配置目录失败: {e}")
+    return path
+
+
+def last_session_path():
+    """上次关闭时脚本的持久化文件路径"""
+    return os.path.join(app_data_dir(), LAST_SESSION_FILENAME)
+
+
+def save_last_session(actions, settings, path=None):
+    """把当前脚本（动作 + 循环设置）写入持久化文件
+
+    采用"先写临时文件再原子替换"，避免写到一半断电/崩溃导致
+    下次启动读到半截 JSON。任何异常都不会抛出，只打印日志，
+    以免关闭流程因配置写入失败而中断。
+
+    Args:
+        actions: 动作列表快照
+        settings: 全局循环设置字典
+        path: 目标文件路径，默认 last_session_path()
+
+    Returns:
+        bool: 是否写入成功
+    """
+    path = path or last_session_path()
+    data = {
+        'version': 2,
+        'settings': settings,
+        'actions': actions,
+        'saved_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+    }
+    tmp_path = path + '.tmp'
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(tmp_path, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+        return True
+    except Exception as e:
+        print(f"保存上次脚本失败: {e}")
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            pass
+        return False
+
+
+def normalize_loaded_script(loaded):
+    """把动作文件的两种格式统一成 (actions, settings)
+
+    兼容：
+        新版：{"version": 2, "settings": {...}, "actions": [...]}
+        旧版：[...]（纯动作数组，无全局设置）
+
+    同时做兼容性修补：
+        - 旧格式 button 值（"Button.left" → "left"）
+        - 缺失 delay 字段时按相邻动作的 time 差值补齐
+
+    Args:
+        loaded: json.load 得到的内容
+
+    Returns:
+        (list, dict): 动作列表与全局设置
+
+    Raises:
+        ValueError: 格式无效
+    """
+    if isinstance(loaded, dict):
+        loaded_actions = loaded.get('actions', [])
+        loaded_settings = loaded.get('settings', {})
+    elif isinstance(loaded, list):
+        loaded_actions = loaded
+        loaded_settings = {}
+    else:
+        raise ValueError("动作文件格式无效（期望动作数组或对象）")
+
+    if not isinstance(loaded_actions, list):
+        raise ValueError("动作数据格式无效（期望数组）")
+    # 过滤非字典元素：人工编辑过的文件里可能出现 null/字符串，
+    # 后续 _update_action_list 会调用 action.get()，留着会直接崩溃
+    loaded_actions = [a for a in loaded_actions if isinstance(a, dict)]
+    if not isinstance(loaded_settings, dict):
+        loaded_settings = {}
+
+    # 兼容旧格式的 button 值（如 "Button.left" → "left"）
+    for action in loaded_actions:
+        if action.get('type') in ('click', 'doubleclick'):
+            btn = action.get('button', '')
+            if isinstance(btn, str) and btn.startswith('Button.'):
+                action['button'] = btn[len('Button.'):]
+
+    # 为每个动作设置 delay（兼容旧格式：没有delay字段时用time差值计算）
+    for i, action in enumerate(loaded_actions):
+        if 'delay' not in action:
+            prev_time = loaded_actions[i - 1].get('time', 0) if i > 0 else 0
+            curr_time = action.get('time', 0)
+            action['delay'] = curr_time - prev_time
+
+    return loaded_actions, loaded_settings
+
 
 class AutoTestGUI:
     def __init__(self):
@@ -124,6 +247,7 @@ class AutoTestGUI:
         
         self.actions = []
         self.actions_lock = Lock()  # 线程锁保护actions
+        self._last_session_restore_failed = False  # 上次脚本恢复是否失败（防止退出时覆盖原文件）
         self.is_recording = False
         self.is_playing = False
         self.in_dialog_operation = False  # 在对话框操作时不记录
@@ -256,7 +380,8 @@ class AutoTestGUI:
         file_menu.add_command(label="保存动作", command=self.save_actions)
         file_menu.add_command(label="加载动作", command=self.load_actions)
         file_menu.add_separator()
-        file_menu.add_command(label="退出", command=self.root.quit)
+        # 走 on_closing 而不是 root.quit：否则菜单退出会跳过清理与"保存上次脚本"
+        file_menu.add_command(label="退出", command=self.on_closing)
 
         # 主框架
         main_frame = ttk.Frame(self.root)
@@ -2199,55 +2324,56 @@ class AutoTestGUI:
         try:
             with open(filepath, 'r', encoding='utf-8') as f:
                 loaded = json.load(f)
-
-            # 兼容两种格式：
-            #   新版：{"version":2, "settings": {...}, "actions": [...]}
-            #   旧版：[...]  （纯动作数组，无全局设置）
-            if isinstance(loaded, dict):
-                loaded_actions = loaded.get('actions', [])
-                loaded_settings = loaded.get('settings', {})
-            elif isinstance(loaded, list):
-                loaded_actions = loaded
-                loaded_settings = {}
-            else:
-                raise ValueError("动作文件格式无效（期望动作数组或对象）")
-
-            if not isinstance(loaded_actions, list):
-                raise ValueError("动作数据格式无效（期望数组）")
-
-            # 兼容旧格式的 button 值（如 "Button.left" → "left"）
-            for action in loaded_actions:
-                if action.get('type') in ('click', 'doubleclick'):
-                    btn = action.get('button', '')
-                    if isinstance(btn, str) and btn.startswith('Button.'):
-                        action['button'] = btn[len('Button.'):]
-
-            # 为每个动作设置 delay（兼容旧格式：没有delay字段时用time差值计算）
-            for i, action in enumerate(loaded_actions):
-                if 'delay' not in action:
-                    if i == 0:
-                        action['delay'] = action.get('time', 0)
-                    else:
-                        prev_time = loaded_actions[i - 1].get('time', 0)
-                        curr_time = action.get('time', 0)
-                        action['delay'] = curr_time - prev_time
-
-            with self.actions_lock:
-                self.actions = loaded_actions
-
-            # 恢复全局循环设置（次数/间隔/随机范围）
-            if loaded_settings:
-                self._apply_global_settings(loaded_settings)
-
-            self._update_action_list()  # 更新动作列表显示
-            if loaded_settings:
-                interval_text = ("随机 %.2f~%.2f秒" % (self.interval_min.get(), self.interval_max.get())
-                                 if self.interval_random.get()
-                                 else "固定 %.2f秒" % self.loop_interval.get())
-                self.status_var.set(f"动作已加载（循环{self.loop_count.get()}次，间隔{interval_text}）")
+            loaded_actions, loaded_settings = normalize_loaded_script(loaded)
+            self._apply_loaded_script(loaded_actions, loaded_settings)
             messagebox.showinfo("成功", "动作已加载！")
         except Exception as e:
             messagebox.showerror("错误", f"加载失败: {str(e)}")
+
+    def _apply_loaded_script(self, loaded_actions, loaded_settings):
+        """把已解析的动作与设置应用到界面（加载与自动恢复共用）"""
+        with self.actions_lock:
+            self.actions = loaded_actions
+
+        # 恢复全局循环设置（次数/间隔/随机范围）
+        if loaded_settings:
+            self._apply_global_settings(loaded_settings)
+
+        self._update_action_list()  # 更新动作列表显示
+        if loaded_settings:
+            interval_text = ("随机 %.2f~%.2f秒" % (self.interval_min.get(), self.interval_max.get())
+                             if self.interval_random.get()
+                             else "固定 %.2f秒" % self.loop_interval.get())
+            self.status_var.set(f"动作已加载（循环{self.loop_count.get()}次，间隔{interval_text}）")
+
+    def _restore_last_session(self):
+        """启动时自动恢复上次关闭时的脚本
+
+        与手动「加载动作」的区别：
+        - 不弹出文件选择框，也不弹成功提示，避免每次启动都被打断；
+        - 失败（文件不存在/损坏）时只在状态栏提示，不弹错误框，
+          以免配置损坏导致程序无法正常使用；
+        - 放在 root.after 中延后执行，保证界面已完整构建。
+        """
+        self._last_session_restore_failed = False
+        path = last_session_path()
+        if not os.path.exists(path):
+            return
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                loaded = json.load(f)
+            loaded_actions, loaded_settings = normalize_loaded_script(loaded)
+            self._apply_loaded_script(loaded_actions, loaded_settings)
+            if loaded_actions:
+                self.status_var.set(
+                    f"已自动恢复上次脚本（{len(loaded_actions)} 个动作）"
+                )
+            else:
+                self.status_var.set("上次脚本为空，未恢复动作")
+        except Exception as e:
+            print(f"自动恢复上次脚本失败: {e}")
+            self._last_session_restore_failed = True
+            self.status_var.set("上次脚本恢复失败，已从空白状态开始")
 
     def _update_action_list(self, scroll_to_end=False, select_index=None):
         """刷新动作列表为Treeview格式，附带延时信息"""
@@ -8292,6 +8418,10 @@ class AutoTestGUI:
         if self.is_playing:
             self.stop_playback()
 
+        # 保存当前脚本，供下次启动自动恢复。
+        # 放在停止录制/回放之后：此时动作列表已稳定，不会写入半截数据。
+        self._save_last_session_on_exit()
+
         # 清理快捷键
         try:
             kb.remove_hotkey('ctrl+q')
@@ -8322,8 +8452,26 @@ class AutoTestGUI:
 
         self.root.destroy()
 
+    def _save_last_session_on_exit(self):
+        """退出时把当前脚本写入持久化文件（失败不打断关闭流程）"""
+        try:
+            with self.actions_lock:
+                actions_snapshot = list(self.actions)
+            # 本次启动时恢复失败、且用户没有重新录入动作：
+            # 此时列表为空并不代表用户的真实状态，写回去会把原来的脚本覆盖掉，
+            # 因此保留原文件，方便下次启动或人工排查。
+            if not actions_snapshot and getattr(self, '_last_session_restore_failed', False):
+                return
+            settings = self._collect_global_settings()
+            save_last_session(actions_snapshot, settings)
+        except Exception as e:
+            print(f"退出时保存脚本失败: {e}")
+
     def run(self):
         self._register_hotkeys()
+        # 延后到主循环启动后恢复上次脚本：此时界面已完整构建，
+        # 动作列表、循环设置控件都已存在，_update_action_list 才能正常刷新。
+        self.root.after(0, self._restore_last_session)
         self.root.mainloop()
 
     def _hotkey_stop_playback(self):
